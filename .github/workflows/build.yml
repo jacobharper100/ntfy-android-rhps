@@ -104,7 +104,7 @@ jobs:
             --repo binwiederhier/ntfy-android \
             --json body -q .body 2>/dev/null || echo "")
 
-          NOTES=$(printf '> Built with custom FCM configuration for ntfy.rhps.dev\n\n%s' "$UPSTREAM_NOTES")
+          NOTES=$(printf '> Built with custom FCM configuration for ntfy.home.rhps.dev\n\n%s' "$UPSTREAM_NOTES")
 
           gh release create "$TAG" "$APK_NAME" \
             --repo ${{ github.repository }} \
