@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import io.heckel.ntfy.BuildConfig
 import io.heckel.ntfy.R
@@ -209,6 +210,23 @@ class SubscriberService : Service() {
      * It is guaranteed that only one of function is run at a time (see mutex above).
      */
     private suspend fun reallyRefreshConnections() {
+        // If the device has no network (airplane mode, offline, etc.), do NOT open connections.
+        // Instead close any open connections and update the foreground notification, keeping the
+        // foreground service ALIVE (see #1709). Stopping it here would force a fresh background
+        // foreground-service start when network returns, which Android 12+ forbids for apps without a
+        // battery-optimization exemption. On network return, Application's callback calls refresh()
+        // again and we reconnect via the normal path below.
+        if (!isNetworkAvailable(this)) {
+            Log.d(TAG, "No network available, closing all connections and waiting for network")
+            connections.values.forEach { connection -> connection.close() }
+            connections.clear()
+            val title = getString(R.string.channel_subscriber_notification_no_network_title)
+            val text = getString(R.string.channel_subscriber_notification_no_network_text)
+            serviceNotification = createNotification(title, text)
+            notificationManager?.notify(NOTIFICATION_SERVICE_ID, serviceNotification)
+            return
+        }
+
         // Group instant subscriptions by base URL, there is only one connection per base URL
         val instantSubscriptions = repository.getSubscriptions().filter { s -> s.instant }
         val activeConnectionIds = connections.keys().toList().toSet()
@@ -331,20 +349,30 @@ class SubscriberService : Service() {
         val thresholdMillis = thresholdSeconds * 1000L
         val allDetails = repository.getConnectionDetails()
         val disconnectedUrls = allDetails.filter { (_, details) ->
-            details.hasError() && details.firstErrorTime > 0L &&
-                (now - details.firstErrorTime) >= thresholdMillis
+            details.disconnectedSince > 0L &&
+                (now - details.disconnectedSince) >= thresholdMillis
         }.keys
 
         if (disconnectedUrls.isNotEmpty()) {
-            val thresholdMinutes = (thresholdSeconds / 60).toInt()
-            showConnectionAlertNotification(disconnectedUrls, thresholdMinutes)
+            // Only post the alert if it isn't already showing. maybeShowConnectionAlert() runs on
+            // every connection retry (~every 2-3 min while a server is down), and re-posting the
+            // same notification re-triggers it: some OEMs (e.g. ColorOS) wake the screen / re-alert
+            // on each notify() despite FLAG_ONLY_ALERT_ONCE. We refresh it only after it's been
+            // cleared (recovery, snooze, or dismiss), so an ongoing outage alerts exactly once.
+            val alreadyShowing = notificationManager?.activeNotifications?.any {
+                it.id == NOTIFICATION_CONNECTION_ALERT_ID
+            } == true
+            if (!alreadyShowing) {
+                val thresholdMinutes = (thresholdSeconds / 60).toInt()
+                showConnectionAlertNotification(disconnectedUrls, thresholdMinutes)
+            }
         }
     }
 
     private fun maybeAutoDismissConnectionAlert() {
         val allDetails = repository.getConnectionDetails()
         val anyStillDisconnected = allDetails.any { (_, details) ->
-            details.hasError() && details.firstErrorTime > 0L
+            details.disconnectedSince > 0L
         }
         if (!anyStillDisconnected) {
             notificationManager?.cancel(NOTIFICATION_CONNECTION_ALERT_ID)
@@ -358,18 +386,18 @@ class SubscriberService : Service() {
             getString(R.string.connection_alert_text_multiple, disconnectedUrls.size, thresholdMinutes)
         }
 
-        val contentIntent = PendingIntent.getActivity(this, 0,
+        val contentIntent = PendingIntent.getActivity(this, REQUEST_CODE_CONTENT,
             Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val snoozeShortIntent = PendingIntent.getBroadcast(this, 0,
+        val snoozeShortIntent = PendingIntent.getBroadcast(this, REQUEST_CODE_SNOOZE_SHORT,
             Intent(this, ConnectionAlertBroadcastReceiver::class.java).apply { action = CONNECTION_ALERT_ACTION_SNOOZE_SHORT },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val snoozeIntent = PendingIntent.getBroadcast(this, 0,
+        val snoozeLongIntent = PendingIntent.getBroadcast(this, REQUEST_CODE_SNOOZE_LONG,
             Intent(this, ConnectionAlertBroadcastReceiver::class.java).apply { action = CONNECTION_ALERT_ACTION_SNOOZE_LONG },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val neverAlertIntent = PendingIntent.getBroadcast(this, 0,
+        val neverAlertIntent = PendingIntent.getBroadcast(this, REQUEST_CODE_NEVER,
             Intent(this, ConnectionAlertBroadcastReceiver::class.java).apply { action = CONNECTION_ALERT_ACTION_NEVER },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val deleteIntent = PendingIntent.getBroadcast(this, 0,
+        val deleteIntent = PendingIntent.getBroadcast(this, REQUEST_CODE_DISMISS,
             Intent(this, ConnectionAlertBroadcastReceiver::class.java).apply { action = CONNECTION_ALERT_ACTION_DISMISS },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
@@ -383,7 +411,7 @@ class SubscriberService : Service() {
             .setOnlyAlertOnce(true)
             .setDeleteIntent(deleteIntent)
             .addAction(NotificationCompat.Action.Builder(0, getString(R.string.connection_alert_action_snooze, CONNECTION_ALERT_SNOOZE_SHORT_HOURS), snoozeShortIntent).build())
-            .addAction(NotificationCompat.Action.Builder(0, getString(R.string.connection_alert_action_snooze, CONNECTION_ALERT_SNOOZE_LONG_HOURS), snoozeIntent).build())
+            .addAction(NotificationCompat.Action.Builder(0, getString(R.string.connection_alert_action_snooze, CONNECTION_ALERT_SNOOZE_LONG_HOURS), snoozeLongIntent).build())
             .addAction(NotificationCompat.Action.Builder(0, getString(R.string.connection_alert_action_never), neverAlertIntent).build())
             .build()
 
@@ -505,9 +533,11 @@ class SubscriberService : Service() {
             when (intent.action) {
                 CONNECTION_ALERT_ACTION_DISMISS, CONNECTION_ALERT_ACTION_SNOOZE_SHORT -> {
                     repository.setConnectionAlertSnoozeUntilTime(System.currentTimeMillis() + CONNECTION_ALERT_SNOOZE_SHORT_MILLIS)
+                    Toast.makeText(context, context.getString(R.string.connection_alert_snoozed_toast, CONNECTION_ALERT_SNOOZE_SHORT_HOURS), Toast.LENGTH_LONG).show()
                 }
                 CONNECTION_ALERT_ACTION_SNOOZE_LONG -> {
                     repository.setConnectionAlertSnoozeUntilTime(System.currentTimeMillis() + CONNECTION_ALERT_SNOOZE_LONG_MILLIS)
+                    Toast.makeText(context, context.getString(R.string.connection_alert_snoozed_toast, CONNECTION_ALERT_SNOOZE_LONG_HOURS), Toast.LENGTH_LONG).show()
                 }
                 CONNECTION_ALERT_ACTION_NEVER -> {
                     repository.setConnectionAlertSeconds(Repository.CONNECTION_ALERT_NEVER)
@@ -547,5 +577,13 @@ class SubscriberService : Service() {
         private const val CONNECTION_ALERT_ACTION_SNOOZE_SHORT = "io.heckel.ntfy.CONNECTION_ALERT_SNOOZE_SHORT"
         private const val CONNECTION_ALERT_ACTION_SNOOZE_LONG = "io.heckel.ntfy.CONNECTION_ALERT_SNOOZE_LONG"
         private const val CONNECTION_ALERT_ACTION_NEVER = "io.heckel.ntfy.CONNECTION_ALERT_NEVER"
+
+        // Unique request codes for connection alert PendingIntents. These must be distinct so
+        // that each PendingIntent is treated as a separate entry by the system.
+        private const val REQUEST_CODE_CONTENT = 0
+        private const val REQUEST_CODE_SNOOZE_SHORT = 1
+        private const val REQUEST_CODE_SNOOZE_LONG = 2
+        private const val REQUEST_CODE_NEVER = 3
+        private const val REQUEST_CODE_DISMISS = 4
     }
 }

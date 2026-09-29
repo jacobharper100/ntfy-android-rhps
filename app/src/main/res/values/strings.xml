@@ -31,6 +31,8 @@
     <string name="channel_subscriber_service_name">Background service</string>
     <string name="channel_connection_alert_name">Connection alerts</string>
     <string name="channel_subscriber_notification_title">Listening for incoming notifications</string>
+    <string name="channel_subscriber_notification_no_network_title">Waiting for network</string>
+    <string name="channel_subscriber_notification_no_network_text">Notifications will resume when Wi-Fi or mobile data is available</string>
     <string name="channel_subscriber_notification_instant_text">Subscribed to instant delivery topics</string>
     <string name="channel_subscriber_notification_instant_text_one">Subscribed to one instant delivery topic</string>
     <string name="channel_subscriber_notification_instant_text_two">Subscribed to two instant delivery topics</string>
@@ -55,6 +57,8 @@
     <!-- %1$d is the snooze duration in hours, currently set to 8 -->
     <string name="connection_alert_action_snooze">Snooze %1$dh</string>
     <string name="connection_alert_action_never">Never show</string>
+    <!-- %1$d is the snooze duration in hours -->
+    <string name="connection_alert_snoozed_toast">Connection lost alert snoozed for %1$dh</string>
 
     <!-- Common refresh toasts -->
     <string name="refresh_message_result">%1$d notification(s) received</string>
